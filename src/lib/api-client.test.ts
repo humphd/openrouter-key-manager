@@ -1,6 +1,7 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
 import { OpenRouterClient } from "./api-client.js";
 import { ApiError } from "../utils/errors.js";
+import { TooManyRequestsResponseError } from "@openrouter/sdk/models/errors";
 
 const mockApiKeys = {
   create: vi.fn(),
@@ -49,7 +50,9 @@ describe("OpenRouterClient", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    client = new OpenRouterClient(mockProvisioningKey, undefined);
+    client = new OpenRouterClient(mockProvisioningKey, {
+      keyWriteRequestsPerMinute: 0,
+    });
   });
 
   afterEach(() => {
@@ -298,6 +301,124 @@ describe("OpenRouterClient", () => {
       await client.deleteKeyByHash("hash-abc");
 
       expect(mockApiKeys.delete).toHaveBeenCalledWith({ hash: "hash-abc" });
+    });
+
+    test("paces key writes to stay below the configured rate", async () => {
+      const pacedClient = new OpenRouterClient(mockProvisioningKey, {
+        keyWriteRequestsPerMinute: 120,
+      });
+      const wait = vi.fn().mockResolvedValue(undefined);
+      Object.assign(pacedClient, { wait });
+      mockApiKeys.delete.mockResolvedValue({});
+
+      await pacedClient.deleteKeyByHash("hash-1");
+      expect(wait).not.toHaveBeenCalled();
+
+      await pacedClient.deleteKeyByHash("hash-2");
+      expect(wait).toHaveBeenCalledTimes(1);
+      expect(wait.mock.calls[0][0]).toBeGreaterThan(0);
+      expect(wait.mock.calls[0][0]).toBeLessThanOrEqual(500);
+    });
+
+    test("pauses, reports, and retries after a 429 response", async () => {
+      const events: Array<Record<string, unknown>> = [];
+      const rateLimitedClient = new OpenRouterClient(mockProvisioningKey, {
+        keyWriteRequestsPerMinute: 0,
+        onRateLimit: (event) => events.push({ ...event }),
+      });
+      const wait = vi.fn().mockResolvedValue(undefined);
+      Object.assign(rateLimitedClient, { wait });
+
+      mockApiKeys.delete
+        .mockRejectedValueOnce(
+          new ApiError("Rate limit exceeded: slow down", 429, {
+            retryAfterMs: 2_000,
+          }),
+        )
+        .mockResolvedValueOnce({});
+
+      await rateLimitedClient.deleteKeyByHash("hash-abc");
+
+      expect(mockApiKeys.delete).toHaveBeenCalledTimes(2);
+      expect(wait).toHaveBeenCalledWith(2_000);
+      expect(events).toEqual([
+        expect.objectContaining({
+          phase: "waiting",
+          operation: "deleting a key",
+          attempt: 1,
+          waitMs: 2_000,
+        }),
+        expect.objectContaining({
+          phase: "resuming",
+          operation: "deleting a key",
+          attempt: 1,
+        }),
+      ]);
+    });
+
+    test("honors Retry-After headers from SDK rate-limit errors", async () => {
+      const rateLimitedClient = new OpenRouterClient(mockProvisioningKey, {
+        keyWriteRequestsPerMinute: 0,
+        onRateLimit: () => {},
+      });
+      const wait = vi.fn().mockResolvedValue(undefined);
+      Object.assign(rateLimitedClient, { wait });
+
+      const response = new Response(null, {
+        status: 429,
+        headers: { "retry-after": "3" },
+      });
+      const sdkError = new TooManyRequestsResponseError(
+        { error: { code: 429, message: "Rate limit exceeded" } },
+        {
+          response,
+          request: new Request("https://openrouter.ai/api/v1/keys/hash-abc"),
+          body: JSON.stringify({
+            error: { code: 429, message: "Rate limit exceeded" },
+          }),
+        },
+      );
+      mockApiKeys.delete
+        .mockRejectedValueOnce(sdkError)
+        .mockResolvedValueOnce({});
+
+      await rateLimitedClient.deleteKeyByHash("hash-abc");
+
+      expect(wait).toHaveBeenCalledWith(3_000);
+      expect(mockApiKeys.delete).toHaveBeenCalledTimes(2);
+    });
+
+    test("honors X-RateLimit-Reset headers from SDK rate-limit errors", async () => {
+      const resetAt = Date.now() + 60_000;
+      const rateLimitedClient = new OpenRouterClient(mockProvisioningKey, {
+        keyWriteRequestsPerMinute: 0,
+        onRateLimit: () => {},
+      });
+      const wait = vi.fn().mockResolvedValue(undefined);
+      Object.assign(rateLimitedClient, { wait });
+
+      const response = new Response(null, {
+        status: 429,
+        headers: { "x-ratelimit-reset": String(resetAt) },
+      });
+      const sdkError = new TooManyRequestsResponseError(
+        { error: { code: 429, message: "Daily key management limit reached" } },
+        {
+          response,
+          request: new Request("https://openrouter.ai/api/v1/keys/hash-abc"),
+          body: "{}",
+        },
+      );
+      mockApiKeys.delete
+        .mockRejectedValueOnce(sdkError)
+        .mockResolvedValueOnce({});
+
+      await rateLimitedClient.deleteKeyByHash("hash-abc");
+
+      const delay = wait.mock.calls[0][0] as number;
+      expect(delay).toBeGreaterThan(50_000);
+      expect(delay).toBeLessThanOrEqual(60_000);
+      expect(mockApiKeys.delete).toHaveBeenCalledTimes(2);
     });
   });
 

@@ -456,6 +456,15 @@ openrouter-key-manager delete --hash abc123... -y
 
 ## Commands
 
+### Rate limiting
+
+Key create, update, and delete requests are paced to stay under OpenRouter's
+per-IP burst limit (up to 60 write requests per minute by default). If a `429`
+rate-limit response is still returned, the command prints a message, pauses
+until the limit clears (honoring `Retry-After` / `X-RateLimit-Reset` headers,
+or using exponential backoff when no headers are present), and then retries
+automatically before continuing.
+
 ### `create`
 
 Create a single API key and save it to a CSV file.
@@ -1165,6 +1174,9 @@ openrouter-key-manager bulk-delete CCP555-keys.csv
 # Delete using JSON file
 openrouter-key-manager bulk-delete keys.json -y
 ```
+
+Progress for each key is printed as it is deleted. If the request is rate
+limited, the command pauses and retries automatically before continuing.
 
 ---
 

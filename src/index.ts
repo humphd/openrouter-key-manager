@@ -66,6 +66,7 @@ export { OpenRouterClient } from "./lib/api-client.js";
 export type {
   AnalyticsMetadata,
   AnalyticsQuery,
+  RateLimitEvent,
   RawAnalyticsResult,
   RawAnalyticsRow,
 } from "./lib/api-client.js";

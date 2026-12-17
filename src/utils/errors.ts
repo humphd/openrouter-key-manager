@@ -5,13 +5,27 @@ export class ValidationError extends Error {
   }
 }
 
+export interface ApiErrorDetails {
+  headers?: Headers;
+  retryAfterMs?: number;
+  rateLimitResetAt?: number;
+}
+
 export class ApiError extends Error {
+  headers?: Headers;
+  retryAfterMs?: number;
+  rateLimitResetAt?: number;
+
   constructor(
     message: string,
     public statusCode?: number,
+    details?: ApiErrorDetails,
   ) {
     super(message);
     this.name = "ApiError";
+    this.headers = details?.headers;
+    this.retryAfterMs = details?.retryAfterMs;
+    this.rateLimitResetAt = details?.rateLimitResetAt;
   }
 }
 

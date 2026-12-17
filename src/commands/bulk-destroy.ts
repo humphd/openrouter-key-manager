@@ -1,3 +1,4 @@
+import chalk from "chalk";
 import { OpenRouterClient } from "../lib/api-client.js";
 import { parseKeyFile } from "../lib/file-parser.js";
 import { getProvisioningKey } from "../utils/config.js";
@@ -34,6 +35,7 @@ export async function bulkDestroy(
   for (const key of keys) {
     try {
       await client.deleteKeyByHash(key.hash);
+      console.error(chalk.green(`✓ Deleted key: "${key.name}"`));
       deleted.push(key.name);
     } catch (error) {
       const errorMessage =

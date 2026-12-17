@@ -1,9 +1,10 @@
+import chalk from "chalk";
 import { OpenRouter } from "@openrouter/sdk";
 import {
   OpenRouterDefaultError,
   OpenRouterError,
 } from "@openrouter/sdk/models/errors";
-import { ApiError } from "../utils/errors.js";
+import { ApiError, type ApiErrorDetails } from "../utils/errors.js";
 import type { GetKeyData, ListData } from "@openrouter/sdk/models/operations";
 import type {
   GetAnalyticsMetaData,
@@ -16,6 +17,14 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_BACKOFF_MS = 60_000;
 const INITIAL_BACKOFF_MS = 1_000;
 const MAX_RETRY_DELAY_MS = 30_000;
+
+// OpenRouter applies a per-IP burst limit to key writes (create/update/delete).
+// Space writes out below the observed limit to avoid tripping it at all; any
+// 429 that still occurs is handled with an explicit pause and retry.
+const DEFAULT_KEY_WRITE_REQUESTS_PER_MINUTE = 60;
+const INITIAL_RATE_LIMIT_BACKOFF_MS = 5_000;
+const MAX_RATE_LIMIT_BACKOFF_MS = 60_000;
+const MAX_RATE_LIMIT_RETRIES = 10;
 
 export interface OpenRouterClientOptions {
   /** The Workspace to use if using something other than "Default" */
@@ -38,6 +47,89 @@ export interface OpenRouterClientOptions {
 
   /** Override the fetch implementation used by the raw analytics transport. */
   fetch?: typeof globalThis.fetch;
+
+  /**
+   * Maximum number of key write requests (create, update, delete) to issue per
+   * minute. Requests are spaced evenly to stay below OpenRouter's per-IP burst
+   * limit. Set to 0 to disable proactive pacing.
+   * @default 60
+   */
+  keyWriteRequestsPerMinute?: number;
+
+  /**
+   * Called when a rate-limited request is about to pause and when it resumes.
+   * Defaults to printing progress to stderr.
+   */
+  onRateLimit?: (event: RateLimitEvent) => void;
+}
+
+export interface RateLimitEvent {
+  phase: "waiting" | "resuming";
+  operation: string;
+  attempt: number;
+  message?: string;
+  waitMs?: number;
+  resumeAt?: Date;
+}
+
+function parseRateLimitDetails(headers?: Headers): ApiErrorDetails {
+  if (!headers) {
+    return {};
+  }
+
+  let retryAfterMs: number | undefined;
+  const retryAfterMsHeader = headers.get("retry-after-ms");
+  if (retryAfterMsHeader) {
+    const parsedMs = Number(retryAfterMsHeader);
+    if (Number.isFinite(parsedMs) && parsedMs > 0) {
+      retryAfterMs = parsedMs;
+    }
+  }
+
+  if (retryAfterMs === undefined) {
+    const retryAfterHeader = headers.get("retry-after");
+    if (retryAfterHeader) {
+      const parsedSeconds = Number(retryAfterHeader);
+      if (Number.isFinite(parsedSeconds) && parsedSeconds > 0) {
+        retryAfterMs = parsedSeconds * 1000;
+      } else {
+        const parsedDate = Date.parse(retryAfterHeader);
+        if (Number.isFinite(parsedDate)) {
+          const deltaMs = parsedDate - Date.now();
+          if (deltaMs > 0) {
+            retryAfterMs = deltaMs;
+          }
+        }
+      }
+    }
+  }
+
+  let rateLimitResetAt: number | undefined;
+  const resetHeader = headers.get("x-ratelimit-reset");
+  if (resetHeader) {
+    const parsedReset = Number(resetHeader);
+    if (Number.isFinite(parsedReset) && parsedReset > 0) {
+      // OpenRouter documents this as milliseconds since the Unix epoch, but
+      // accept seconds too in case a proxy or newer API returns them.
+      rateLimitResetAt =
+        parsedReset < 1_000_000_000_000 ? parsedReset * 1000 : parsedReset;
+    }
+  }
+
+  return { headers, retryAfterMs, rateLimitResetAt };
+}
+
+function formatWaitDuration(milliseconds: number): string {
+  if (milliseconds < 1000) {
+    return `${Math.max(1, Math.round(milliseconds))}ms`;
+  }
+  const totalSeconds = Math.ceil(milliseconds / 1000);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
 }
 
 export type AnalyticsMetadata = GetAnalyticsMetaData;
@@ -63,6 +155,9 @@ export class OpenRouterClient {
   private readonly timeout: number;
   private readonly serverURL: string;
   private readonly fetcher: typeof globalThis.fetch;
+  private readonly onRateLimit?: (event: RateLimitEvent) => void;
+  private readonly keyWriteIntervalMs: number;
+  private nextKeyWriteAt = 0;
 
   constructor(provisioningKey: string, options: OpenRouterClientOptions = {}) {
     const { timeout = DEFAULT_TIMEOUT_MS, verbose = false } = options;
@@ -71,6 +166,14 @@ export class OpenRouterClient {
     this.workspaceId = options.workspace?.id;
     this.provisioningKey = provisioningKey;
     this.timeout = timeout;
+    this.onRateLimit = options.onRateLimit;
+    const requestsPerMinute =
+      options.keyWriteRequestsPerMinute ??
+      DEFAULT_KEY_WRITE_REQUESTS_PER_MINUTE;
+    this.keyWriteIntervalMs =
+      Number.isFinite(requestsPerMinute) && requestsPerMinute > 0
+        ? 60_000 / requestsPerMinute
+        : 0;
     this.serverURL = (
       options.serverURL ??
       process.env.OPENROUTER_BASE_URL ??
@@ -95,7 +198,11 @@ export class OpenRouterClient {
     });
   }
 
-  private apiErrorForStatus(status: number, errorMessage: string): ApiError {
+  private apiErrorForStatus(
+    status: number,
+    errorMessage: string,
+    details?: ApiErrorDetails,
+  ): ApiError {
     switch (status) {
       case 400:
         return new ApiError(`Bad request: ${errorMessage}`, status);
@@ -111,7 +218,11 @@ export class OpenRouterClient {
       case 408:
         return new ApiError(`Request timeout: ${errorMessage}`, status);
       case 429:
-        return new ApiError(`Rate limit exceeded: ${errorMessage}`, status);
+        return new ApiError(
+          `Rate limit exceeded: ${errorMessage}`,
+          status,
+          details,
+        );
       case 500:
         return new ApiError(`Server error: ${errorMessage}`, status);
       default:
@@ -132,9 +243,14 @@ export class OpenRouterClient {
       error instanceof OpenRouterDefaultError
     ) {
       const status = error.statusCode;
-      const errorMessage = error.body || error.message;
+      const errorMessage =
+        status === 429 ? error.message : error.body || error.message;
 
-      return this.apiErrorForStatus(status, errorMessage);
+      return this.apiErrorForStatus(
+        status,
+        errorMessage,
+        parseRateLimitDetails(error.headers),
+      );
     }
 
     if (error instanceof Error && error.name === "RequestTimeoutError") {
@@ -259,6 +375,96 @@ export class OpenRouterClient {
     return new Promise((resolve) => setTimeout(resolve, milliseconds));
   }
 
+  private async waitForKeyWriteSlot(): Promise<void> {
+    if (this.keyWriteIntervalMs <= 0) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now < this.nextKeyWriteAt) {
+      await this.wait(this.nextKeyWriteAt - now);
+    }
+    this.nextKeyWriteAt = Date.now() + this.keyWriteIntervalMs;
+  }
+
+  private rateLimitDelayMs(error: ApiError, attempt: number): number {
+    if (typeof error.retryAfterMs === "number" && error.retryAfterMs > 0) {
+      return error.retryAfterMs;
+    }
+
+    if (typeof error.rateLimitResetAt === "number") {
+      const remaining = error.rateLimitResetAt - Date.now();
+      if (remaining > 0) {
+        return remaining;
+      }
+    }
+
+    return Math.min(
+      INITIAL_RATE_LIMIT_BACKOFF_MS * 2 ** Math.max(0, attempt - 1),
+      MAX_RATE_LIMIT_BACKOFF_MS,
+    );
+  }
+
+  private notifyRateLimit(event: RateLimitEvent): void {
+    if (this.onRateLimit) {
+      this.onRateLimit(event);
+      return;
+    }
+
+    if (event.phase === "waiting") {
+      const reason = event.message ? `: ${event.message}` : "";
+      console.error(
+        chalk.yellow(
+          `⏳ Rate limited while ${event.operation}${reason}. Pausing ` +
+            `${formatWaitDuration(event.waitMs ?? 0)} before retrying ` +
+            `(attempt ${event.attempt}).`,
+        ),
+      );
+      return;
+    }
+
+    console.error(
+      chalk.gray(`▶ Resuming after rate limit pause (${event.operation}).`),
+    );
+  }
+
+  private async runKeyWrite<T>(
+    operation: string,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    let attempt = 0;
+
+    while (true) {
+      await this.waitForKeyWriteSlot();
+
+      try {
+        return await write();
+      } catch (error) {
+        const apiError = this.toApiError(error);
+        if (apiError.statusCode !== 429) {
+          throw apiError;
+        }
+
+        attempt += 1;
+        if (attempt > MAX_RATE_LIMIT_RETRIES) {
+          throw apiError;
+        }
+
+        const waitMs = this.rateLimitDelayMs(apiError, attempt);
+        this.notifyRateLimit({
+          phase: "waiting",
+          operation,
+          attempt,
+          message: apiError.message,
+          waitMs,
+          resumeAt: new Date(Date.now() + waitMs),
+        });
+        await this.wait(waitMs);
+        this.notifyRateLimit({ phase: "resuming", operation, attempt });
+      }
+    }
+  }
+
   private parseRawAnalyticsResult(
     payload: Record<string, unknown> | undefined,
   ): RawAnalyticsResult {
@@ -301,7 +507,7 @@ export class OpenRouterClient {
     limit: number,
     expiresAt?: string,
   ): Promise<{ key: string; hash: string }> {
-    try {
+    return this.runKeyWrite("creating a key", async () => {
       const response = await this.client.apiKeys.create({
         requestBody: {
           name: keyName,
@@ -312,9 +518,7 @@ export class OpenRouterClient {
       });
 
       return { key: response.key, hash: response.data.hash };
-    } catch (error) {
-      throw this.toApiError(error);
-    }
+    });
   }
 
   async listKeys(includeDisabled: boolean = false): Promise<ListData[]> {
@@ -336,29 +540,25 @@ export class OpenRouterClient {
   }
 
   async disableKey(hash: string): Promise<void> {
-    try {
+    await this.runKeyWrite("disabling a key", async () => {
       await this.client.apiKeys.update({
         hash,
         requestBody: {
           disabled: true,
         },
       });
-    } catch (error) {
-      throw this.toApiError(error);
-    }
+    });
   }
 
   async enableKey(hash: string): Promise<void> {
-    try {
+    await this.runKeyWrite("enabling a key", async () => {
       await this.client.apiKeys.update({
         hash,
         requestBody: {
           disabled: false,
         },
       });
-    } catch (error) {
-      throw this.toApiError(error);
-    }
+    });
   }
 
   async getKey(hash: string): Promise<GetKeyData> {
@@ -371,24 +571,20 @@ export class OpenRouterClient {
   }
 
   async setKeyLimit(hash: string, limit: number): Promise<void> {
-    try {
+    await this.runKeyWrite("updating a key limit", async () => {
       await this.client.apiKeys.update({
         hash,
         requestBody: {
           limit,
         },
       });
-    } catch (error) {
-      throw this.toApiError(error);
-    }
+    });
   }
 
   async deleteKeyByHash(hash: string): Promise<void> {
-    try {
+    await this.runKeyWrite("deleting a key", async () => {
       await this.client.apiKeys.delete({ hash });
-    } catch (error) {
-      throw this.toApiError(error);
-    }
+    });
   }
 
   async deleteKey(keyName: string): Promise<void> {

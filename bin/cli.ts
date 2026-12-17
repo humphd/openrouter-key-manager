@@ -391,11 +391,7 @@ program
 
       const result = await destroy(opts);
 
-      // Display results
-      for (const keyName of result.deleted) {
-        console.error(chalk.green(`✓ Deleted: ${keyName}`));
-      }
-
+      // Per-key progress is printed as each key is deleted.
       console.error(
         chalk.blue(`\n${result.deleted.length} key(s) deleted successfully`),
       );
@@ -450,11 +446,7 @@ program
 
       const result = await bulkDestroy(file, opts);
 
-      // Display results
-      for (const keyName of result.deleted) {
-        console.error(chalk.green(`✓ Deleted: ${keyName}`));
-      }
-
+      // Per-key progress is printed as each key is deleted.
       console.error(
         chalk.blue(`\n${result.deleted.length} key(s) deleted successfully`),
       );
