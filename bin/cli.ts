@@ -8,6 +8,9 @@ import Table from "cli-table3";
 
 import {
   analytics,
+  analyticsCollect,
+  analyticsQuery,
+  analyticsReport,
   bulkCreate,
   bulkDestroy,
   bulkRotate,
@@ -32,10 +35,16 @@ import {
   rotate,
   setLimit,
   validateFormat,
+  writeAnalyticsReport,
+  formatDryRunPlans,
+  outputAnalyticsQueryResult,
 } from "../src/index.js";
 import type {
+  AnalyticsCollectOptions,
   AnalyticsOptions,
   AnalyticsPeriod,
+  AnalyticsQueryOptions,
+  AnalyticsReportOptions,
   AnalyticsView,
   BulkCreateOptions,
   BulkDestroyOptions,
@@ -77,6 +86,28 @@ type AnalyticsCliOptions = AnalyticsOptions & {
   format?: string;
   output?: string;
 };
+
+function parseNumberOption(value: string): number {
+  return Number(value);
+}
+
+function announceWorkspace(
+  workspace: { name: string; slug: string; id: string },
+  requestedSelector?: string,
+): void {
+  console.error(
+    chalk.blue(
+      `Workspace: ${workspace.name} (${workspace.slug}) [${workspace.id}]`,
+    ),
+  );
+  if (!requestedSelector) {
+    console.error(
+      chalk.yellow(
+        `Warning: no --workspace specified; using workspace "${workspace.name}".`,
+      ),
+    );
+  }
+}
 
 async function confirmAction(
   action: string,
@@ -242,10 +273,17 @@ program
   .option("-f, --format <format>", "Output format (table, json, csv)", "table")
   .option("-o, --output <file>", "Output file")
   .option("--full", "Show full name and hash (default: truncated)")
+  .option("--identity <file>", "Identity overrides/section regex JSON")
   .action(async (options) => {
     try {
-      const opts = mergeOptions<ListOptions>(options, program.opts());
-      const keyList = await list(opts);
+      const opts = mergeOptions<ListOptions & { identity?: string }>(
+        options,
+        program.opts(),
+      );
+      const keyList = await list({
+        ...opts,
+        identityFile: opts.identity,
+      });
 
       console.error(chalk.blue(`Found ${keyList.length} key(s)\n`));
       if (!opts.includeDisabled) {
@@ -504,7 +542,7 @@ program
   });
 
 // ANALYTICS command
-program
+const analyticsCommand = program
   .command("analytics")
   .description("Show curated workspace usage analytics")
   .option("--summary", "Show one aggregate workspace row")
@@ -514,6 +552,8 @@ program
     "Completed UTC period (hour, day, 7-days, 30-days, 90-days)",
     "30-days",
   )
+  .option("--from <date>", "Custom range start (UTC, YYYY-MM-DD or ISO)")
+  .option("--to <date>", "Custom range end (exclusive, UTC)")
   .option("-p, --pattern <pattern>", "Filter API keys by glob pattern")
   .option("--include-disabled", "Include disabled keys (default false)")
   .option("-f, --format <format>", "Output format (table, json, csv)", "table")
@@ -538,8 +578,12 @@ program
         workspace: opts.workspace,
         view,
         period: opts.period as AnalyticsPeriod,
+        from: opts.from,
+        to: opts.to,
         pattern: opts.pattern,
         includeDisabled: opts.includeDisabled,
+        onWorkspaceResolved: (workspace) =>
+          announceWorkspace(workspace, opts.workspace),
       });
 
       for (const warning of result.warnings) {
@@ -554,6 +598,367 @@ program
       }
 
       await outputAnalytics(result, format, opts.output);
+    } catch (error) {
+      handleCommandError(error);
+    }
+  });
+
+analyticsCommand
+  .command("query")
+  .description("Run a validated, chunked, merged advanced analytics query")
+  .option("--query <file>", "JSON query body file")
+  .option("--from <date>", "Range start (UTC, YYYY-MM-DD or ISO)")
+  .option("--to <date>", "Range end (exclusive, UTC)")
+  .option("--metrics <metrics>", "Comma-separated metric names")
+  .option("--dimensions <dimensions>", "Comma-separated dimension names")
+  .option("--granularity <granularity>", "Time granularity (day, week, ...)")
+  .option(
+    "--filter <filter>",
+    "Filter expression field=operator:value (repeatable)",
+    (value: string, previous: string[]) => [...previous, value],
+    [] as string[],
+  )
+  .option("--limit <number>", "Max rows per query (<=10000)", parseNumberOption)
+  .option("--group-limit <number>", "Max rows per group", parseNumberOption)
+  .option("--order-by <order>", "Order by field:asc|desc")
+  .option("--dry-run", "Print planned queries without executing them")
+  .option(
+    "--concurrency <number>",
+    "Max concurrent chunk queries",
+    parseNumberOption,
+  )
+  .option("--cache-dir <dir>", "Directory for resumable query cache")
+  .option("--refresh", "Ignore cached query responses")
+  .option(
+    "--max-chunk-days <days>",
+    "Max days per chunk (<=31)",
+    parseNumberOption,
+  )
+  .option("-f, --format <format>", "Output format (table, json, csv)", "table")
+  .option("-o, --output <file>", "Write query output to a file")
+  .option("--manifest <file>", "Write query manifest/provenance JSON")
+  .action(async (options) => {
+    try {
+      const opts = mergeOptions<
+        AnalyticsQueryOptions & {
+          query?: string;
+          format?: string;
+          output?: string;
+          manifest?: string;
+          filter?: string[];
+        }
+      >(options, program.opts());
+      const format = validateFormat(opts.format ?? "table");
+      const result = await analyticsQuery({
+        provisioningKey: opts.provisioningKey,
+        workspace: opts.workspace,
+        query: opts.query,
+        from: opts.from,
+        to: opts.to,
+        metrics: opts.metrics,
+        dimensions: opts.dimensions,
+        granularity: opts.granularity,
+        filters: opts.filter,
+        limit: opts.limit,
+        groupLimit: opts.groupLimit,
+        orderBy: opts.orderBy,
+        dryRun: opts.dryRun,
+        concurrency: opts.concurrency,
+        cacheDir: opts.cacheDir,
+        refresh: opts.refresh,
+        maxChunkDays: opts.maxChunkDays,
+        onWorkspaceResolved: (workspace) =>
+          announceWorkspace(workspace, opts.workspace),
+      });
+
+      for (const warning of result.warnings) {
+        console.error(chalk.yellow(`Warning: ${warning}`));
+      }
+      if (result.truncated) {
+        console.error(
+          chalk.yellow(
+            "Warning: OpenRouter truncated at least one analytics query; output is partial.",
+          ),
+        );
+      }
+      if (opts.manifest) {
+        await writeFile(
+          opts.manifest,
+          JSON.stringify(result.manifest, null, 2),
+          "utf-8",
+        );
+        console.error(chalk.blue(`Manifest written to ${opts.manifest}`));
+      }
+      if (opts.dryRun && format === "table" && !opts.output) {
+        console.log(formatDryRunPlans(result));
+      } else {
+        await outputAnalyticsQueryResult(result, format, opts.output);
+      }
+    } catch (error) {
+      handleCommandError(error);
+    }
+  });
+
+analyticsCommand
+  .command("collect")
+  .description(
+    "Collect named analytics datasets with chunking, merging, manifests, and optional outlier views",
+  )
+  .requiredOption("--from <date>", "Range start (UTC, YYYY-MM-DD or ISO)")
+  .requiredOption("--to <date>", "Range end (exclusive, UTC)")
+  .option("--datasets <list>", "Comma-separated dataset names")
+  .option("--metrics <list>", "Comma-separated metric names")
+  .option("--out-dir <dir>", "Output directory", "analytics")
+  .option("--format <format>", "Dataset file format (json, csv, both)", "both")
+  .option("-p, --pattern <pattern>", "Filter keys by glob pattern")
+  .option(
+    "--exclude-disabled",
+    "Exclude disabled keys from key-filtered queries",
+  )
+  .option(
+    "--key-filter <mode>",
+    "Key filter mode: workspace (historical) or current",
+    "workspace",
+  )
+  .option(
+    "--no-disambiguate-duplicate-keys",
+    "Disable per-key queries for duplicate key names",
+  )
+  .option(
+    "--outlier <selector>",
+    "Outlier: none, auto, hash, name, or email",
+    "none",
+  )
+  .option(
+    "--outlier-metric <metric>",
+    "Metric used for auto outlier detection",
+    "tokens_total",
+  )
+  .option("--identity <file>", "Identity overrides/section regex JSON")
+  .option("--classification <file>", "Coding-agent classification JSON")
+  .option("--concurrency <number>", "Max concurrent queries", parseNumberOption)
+  .option("--cache-dir <dir>", "Directory for resumable query cache")
+  .option("--refresh", "Ignore cached query responses")
+  .option(
+    "--max-chunk-days <days>",
+    "Max days per chunk (<=31)",
+    parseNumberOption,
+  )
+  .option("--dry-run", "Plan queries without executing or writing files")
+  .action(async (options) => {
+    try {
+      const opts = mergeOptions<
+        AnalyticsCollectOptions & {
+          excludeDisabled?: boolean;
+          disambiguateDuplicateKeys?: boolean;
+          format?: string;
+          identity?: string;
+          classification?: string;
+        }
+      >(options, program.opts());
+      if (!["json", "csv", "both"].includes(opts.format ?? "both")) {
+        throw new Error("Format must be one of: json, csv, both");
+      }
+      const result = await analyticsCollect({
+        provisioningKey: opts.provisioningKey,
+        workspace: opts.workspace,
+        from: opts.from,
+        to: opts.to,
+        datasets: opts.datasets,
+        metrics: opts.metrics,
+        outDir: opts.outDir,
+        format: (opts.format ?? "both") as "json" | "csv" | "both",
+        pattern: opts.pattern,
+        includeDisabled: !opts.excludeDisabled,
+        keyFilter: opts.keyFilter,
+        disambiguateDuplicateKeys: opts.disambiguateDuplicateKeys,
+        outlier: opts.outlier,
+        outlierMetric: opts.outlierMetric,
+        identityFile: opts.identity,
+        classificationFile: opts.classification,
+        concurrency: opts.concurrency,
+        cacheDir: opts.cacheDir,
+        refresh: opts.refresh,
+        maxChunkDays: opts.maxChunkDays,
+        dryRun: opts.dryRun,
+        onWorkspaceResolved: (workspace) =>
+          announceWorkspace(workspace, opts.workspace),
+      });
+
+      if (result.manifest.warnings.length > 0) {
+        for (const warning of result.manifest.warnings) {
+          console.error(chalk.yellow(`Warning: ${warning}`));
+        }
+      }
+      if (result.manifest.truncated) {
+        console.error(
+          chalk.yellow(
+            "Warning: OpenRouter truncated at least one analytics query; output is partial.",
+          ),
+        );
+      }
+      if (opts.dryRun) {
+        const plans = result.plans ?? [];
+        console.log(`Dry run: ${plans.length} planned query(ies)`);
+        for (const plan of plans) {
+          console.log(
+            `  ${plan.range.start} -> ${plan.range.end}: metrics=${plan.metrics.join(",")} dimensions=${plan.dimensions.join(",") || "(none)"} limit=${plan.limit}`,
+          );
+        }
+      } else {
+        console.error(
+          chalk.green(
+            `Collected ${Object.keys(result.datasets).length} dataset(s) into ${result.outDir}`,
+          ),
+        );
+        if (result.outlier) {
+          console.error(
+            chalk.blue(
+              `Outlier: ${result.outlier.email ?? result.outlier.keyNames[0] ?? result.outlier.apiKeyId} (${result.outlier.metric} share ${(result.outlier.share * 100).toFixed(1)}%)`,
+            ),
+          );
+        }
+      }
+    } catch (error) {
+      handleCommandError(error);
+    }
+  });
+
+analyticsCommand
+  .command("report")
+  .description(
+    "Build an analytics HTML/PDF report with charts, outlier comparison, and anonymization",
+  )
+  .requiredOption("--from <date>", "Range start (UTC, YYYY-MM-DD or ISO)")
+  .requiredOption("--to <date>", "Range end (exclusive, UTC)")
+  .option(
+    "--outlier <selector>",
+    "Outlier: auto, none, hash, name, or email",
+    "auto",
+  )
+  .option(
+    "--outlier-metric <metric>",
+    "Metric used for auto outlier detection",
+    "tokens_total",
+  )
+  .option("--anon", "Anonymize report and verify no identifiers leak")
+  .option("--redact", "Alias for --anon")
+  .option(
+    "--exclude-outlier",
+    "Use excluding-outlier totals for main report views",
+  )
+  .option("--no-individual-rows", "Omit individual student/key rows")
+  .option("--theme <theme>", "Report theme (light, dark, auto)", "light")
+  .option("--format <format>", "Report format (html, pdf)", "html")
+  .option("-o, --output <file>", "Report output file")
+  .option(
+    "--projection-weeks <number>",
+    "Projection horizon in weeks",
+    parseNumberOption,
+  )
+  .option("--adoptions <list>", "Comma-separated adoption scenarios (0-1)")
+  .option(
+    "--collection-dir <dir>",
+    "Also write raw collection datasets to this directory",
+  )
+  .option("-p, --pattern <pattern>", "Filter keys by glob pattern")
+  .option(
+    "--exclude-disabled",
+    "Exclude disabled keys from key-filtered queries",
+  )
+  .option(
+    "--key-filter <mode>",
+    "Key filter mode: workspace (historical) or current",
+    "workspace",
+  )
+  .option(
+    "--no-disambiguate-duplicate-keys",
+    "Disable per-key queries for duplicate key names",
+  )
+  .option("--identity <file>", "Identity overrides/section regex JSON")
+  .option("--classification <file>", "Coding-agent classification JSON")
+  .option("--concurrency <number>", "Max concurrent queries", parseNumberOption)
+  .option("--cache-dir <dir>", "Directory for resumable query cache")
+  .option("--refresh", "Ignore cached query responses")
+  .option(
+    "--max-chunk-days <days>",
+    "Max days per chunk (<=31)",
+    parseNumberOption,
+  )
+  .action(async (options) => {
+    try {
+      const opts = mergeOptions<
+        AnalyticsReportOptions & {
+          anon?: boolean;
+          redact?: boolean;
+          excludeDisabled?: boolean;
+          disambiguateDuplicateKeys?: boolean;
+          individualRows?: boolean;
+          adoptions?: string;
+          collectionDir?: string;
+          identity?: string;
+          classification?: string;
+        }
+      >(options, program.opts());
+      if (
+        opts.format !== undefined &&
+        opts.format !== "html" &&
+        opts.format !== "pdf"
+      ) {
+        throw new Error("Format must be one of: html, pdf");
+      }
+      const format: "html" | "pdf" = opts.format === "pdf" ? "pdf" : "html";
+      const result = await analyticsReport({
+        provisioningKey: opts.provisioningKey,
+        workspace: opts.workspace,
+        from: opts.from,
+        to: opts.to,
+        outlier: opts.outlier,
+        outlierMetric: opts.outlierMetric,
+        anonymize: Boolean(opts.anon || opts.redact),
+        excludeOutlier: opts.excludeOutlier,
+        includeIndividualRows: opts.individualRows !== false,
+        theme: opts.theme as AnalyticsReportOptions["theme"],
+        format,
+        projectionWeeks: opts.projectionWeeks,
+        adoptionScenarios: opts.adoptions,
+        collectionDir: opts.collectionDir,
+        pattern: opts.pattern,
+        includeDisabled: !opts.excludeDisabled,
+        keyFilter: opts.keyFilter,
+        disambiguateDuplicateKeys: opts.disambiguateDuplicateKeys,
+        identityFile: opts.identity,
+        classificationFile: opts.classification,
+        concurrency: opts.concurrency,
+        cacheDir: opts.cacheDir,
+        refresh: opts.refresh,
+        maxChunkDays: opts.maxChunkDays,
+        onWorkspaceResolved: (workspace) =>
+          announceWorkspace(workspace, opts.workspace),
+      });
+
+      for (const warning of result.manifest.warnings) {
+        console.error(chalk.yellow(`Warning: ${warning}`));
+      }
+      if (result.manifest.truncated) {
+        console.error(
+          chalk.yellow(
+            "Warning: OpenRouter truncated at least one analytics query; output is partial.",
+          ),
+        );
+      }
+      const outputFile = await writeAnalyticsReport(result, {
+        format,
+        output: opts.output,
+      });
+      console.error(chalk.green(`✓ Report written to ${outputFile}`));
+      if (result.anonymized) {
+        console.error(
+          chalk.blue(
+            "Anonymized mode: identifiers verified absent from report.",
+          ),
+        );
+      }
     } catch (error) {
       handleCommandError(error);
     }

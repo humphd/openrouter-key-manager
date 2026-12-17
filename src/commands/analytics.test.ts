@@ -5,6 +5,7 @@ import type { Workspace } from "@openrouter/sdk/models";
 const mocks = vi.hoisted(() => ({
   listKeys: vi.fn(),
   queryAnalytics: vi.fn(),
+  getAnalyticsMeta: vi.fn(),
   resolveWorkspaceRequired: vi.fn(),
 }));
 
@@ -12,6 +13,7 @@ vi.mock("../lib/api-client.js", () => ({
   OpenRouterClient: class {
     listKeys = mocks.listKeys;
     queryAnalytics = mocks.queryAnalytics;
+    getAnalyticsMeta = mocks.getAnalyticsMeta;
   },
 }));
 
@@ -30,6 +32,33 @@ const workspace = {
   name: "Default Workspace",
   slug: "default",
 } as Workspace;
+
+const analyticsMeta = {
+  metrics: [
+    "request_count",
+    "total_usage",
+    "tokens_total",
+    "tokens_prompt",
+    "tokens_completion",
+    "reasoning_tokens",
+    "cached_tokens",
+  ].map((name) => ({
+    name,
+    displayLabel: name,
+    displayFormat: "number",
+    isRate: false,
+  })),
+  dimensions: [
+    { name: "api_key_id", displayLabel: "Key" },
+    { name: "model", displayLabel: "Model" },
+    { name: "workspace", displayLabel: "Workspace" },
+  ],
+  granularities: [{ name: "day", displayLabel: "Day" }],
+  operators: [
+    { name: "eq", valueType: "scalar" },
+    { name: "in", valueType: "array" },
+  ],
+};
 
 function key(name: string, hash: string, disabled: boolean = false): ListData {
   return { name, hash, disabled } as ListData;
@@ -98,6 +127,7 @@ describe("analytics", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-15T12:34:00Z"));
     mocks.resolveWorkspaceRequired.mockResolvedValue(workspace);
+    mocks.getAnalyticsMeta.mockResolvedValue(analyticsMeta);
   });
 
   test("returns key rows, normalizes numeric strings, and fills zero usage", async () => {
@@ -196,12 +226,15 @@ describe("analytics", () => {
       key("duplicate", "hash-one"),
       key("duplicate", "hash-two"),
     ]);
-    mocks.queryAnalytics.mockResolvedValue(
-      rawResult([
-        { api_key_id: "duplicate", request_count: "1" },
-        { api_key_id: "duplicate", request_count: "2" },
-      ]),
-    );
+    mocks.queryAnalytics.mockImplementation(async (query) => {
+      const hashes = query.filters[1].value;
+      return rawResult([
+        {
+          api_key_id: "duplicate",
+          request_count: hashes.includes("hash-one") ? "1" : "2",
+        },
+      ]);
+    });
 
     const result = await analytics({ provisioningKey: "test-key" });
 
@@ -272,7 +305,7 @@ describe("analytics", () => {
               cached_tokens: "60",
             },
           ],
-          { queryTimeMs: 7, truncated: true },
+          { queryTimeMs: 7, truncated: false },
         ),
       )
       .mockResolvedValueOnce(
@@ -300,7 +333,7 @@ describe("analytics", () => {
     expect(result).toMatchObject({
       queryCount: 3,
       queryTimeMs: 23,
-      truncated: true,
+      truncated: false,
       warnings: ["first warning", "third warning"],
     });
     expect(result.rows[0]).toMatchObject({

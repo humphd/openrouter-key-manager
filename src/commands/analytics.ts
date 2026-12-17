@@ -4,12 +4,27 @@ import type { ListData } from "@openrouter/sdk/models/operations";
 import {
   OpenRouterClient,
   type AnalyticsQuery,
-  type RawAnalyticsResult,
   type RawAnalyticsRow,
 } from "../lib/api-client.js";
 import type { GlobalOptions } from "../types.js";
+import { ValidationError } from "../utils/errors.js";
 import { getProvisioningKey } from "../utils/config.js";
 import { resolveWorkspaceRequired } from "../utils/workspaces.js";
+import {
+  buildKeyFilterGroups,
+  type KeyFilterGroup,
+} from "../lib/analytics/identity.js";
+import { sanitizeMetricValue } from "../lib/analytics/normalize.js";
+import {
+  executeAnalyticsQuery,
+  type ExecuteAnalyticsQueryResult,
+} from "../lib/analytics/query.js";
+import {
+  parseAnalyticsDate,
+  parseAnalyticsRange,
+  splitAnalyticsRange,
+  type AnalyticsRange,
+} from "../lib/analytics/range.js";
 
 export type AnalyticsView = "keys" | "summary" | "models";
 export type AnalyticsPeriod = "hour" | "day" | "7-days" | "30-days" | "90-days";
@@ -17,14 +32,14 @@ export type AnalyticsPeriod = "hour" | "day" | "7-days" | "30-days" | "90-days";
 export interface AnalyticsOptions extends GlobalOptions {
   view?: AnalyticsView;
   period?: AnalyticsPeriod;
+  from?: string;
+  to?: string;
   pattern?: string;
   includeDisabled?: boolean;
+  onWorkspaceResolved?: (workspace: Workspace) => void;
 }
 
-export interface AnalyticsRange {
-  start: string;
-  end: string;
-}
+export type { AnalyticsRange };
 
 export interface AnalyticsMetrics {
   requests: number;
@@ -55,7 +70,7 @@ export interface AnalyticsModelRow extends AnalyticsMetrics {
 
 interface AnalyticsResultBase {
   workspace: Pick<Workspace, "id" | "name" | "slug">;
-  period: AnalyticsPeriod;
+  period: AnalyticsPeriod | "custom";
   range: AnalyticsRange;
   queryCount: number;
   queryTimeMs: number;
@@ -101,20 +116,9 @@ type AdditiveMetrics = Omit<
   "cacheHitRate" | "blendedCostPerMillion"
 >;
 
-interface ChunkResult {
-  result: RawAnalyticsResult;
-  range: AnalyticsRange;
-}
-
 function subtractUtcDays(date: Date, days: number): Date {
   const result = new Date(date);
   result.setUTCDate(result.getUTCDate() - days);
-  return result;
-}
-
-function addUtcDays(date: Date, days: number): Date {
-  const result = new Date(date);
-  result.setUTCDate(result.getUTCDate() + days);
   return result;
 }
 
@@ -146,21 +150,7 @@ export function getAnalyticsChunks(
   now: Date = new Date(),
 ): AnalyticsRange[] {
   const range = getAnalyticsRange(period, now);
-  if (period !== "90-days") {
-    return [range];
-  }
-
-  const chunks: AnalyticsRange[] = [];
-  let start = new Date(range.start);
-  const overallEnd = new Date(range.end);
-
-  while (start < overallEnd) {
-    const end = addUtcDays(start, 30);
-    chunks.push({ start: start.toISOString(), end: end.toISOString() });
-    start = end;
-  }
-
-  return chunks;
+  return splitAnalyticsRange(range, 30);
 }
 
 function zeroAdditiveMetrics(): AdditiveMetrics {
@@ -175,21 +165,15 @@ function zeroAdditiveMetrics(): AdditiveMetrics {
   };
 }
 
-function numberValue(row: RawAnalyticsRow, field: string): number {
-  const value = row[field];
-  const number = typeof value === "number" ? value : Number(value ?? 0);
-  return Number.isFinite(number) ? number : 0;
-}
-
 function metricsFromRow(row: RawAnalyticsRow): AdditiveMetrics {
   return {
-    requests: numberValue(row, "request_count"),
-    totalSpend: numberValue(row, "total_usage"),
-    totalTokens: numberValue(row, "tokens_total"),
-    promptTokens: numberValue(row, "tokens_prompt"),
-    completionTokens: numberValue(row, "tokens_completion"),
-    reasoningTokens: numberValue(row, "reasoning_tokens"),
-    cachedTokens: numberValue(row, "cached_tokens"),
+    requests: sanitizeMetricValue(row.request_count),
+    totalSpend: sanitizeMetricValue(row.total_usage),
+    totalTokens: sanitizeMetricValue(row.tokens_total),
+    promptTokens: sanitizeMetricValue(row.tokens_prompt),
+    completionTokens: sanitizeMetricValue(row.tokens_completion),
+    reasoningTokens: sanitizeMetricValue(row.reasoning_tokens),
+    cachedTokens: sanitizeMetricValue(row.cached_tokens),
   };
 }
 
@@ -247,102 +231,34 @@ function buildQuery(
       { field: "api_key_id", operator: "in", value: keyHashes },
     ],
     timeRange: {
-      start: new Date(range.start),
-      end: new Date(range.end),
+      start: parseAnalyticsDate(range.start),
+      end: parseAnalyticsDate(range.end),
     },
+    limit: 10000,
   };
 }
 
-function resultMetadata(chunks: ChunkResult[]) {
+function emptyMetadata() {
   return {
-    queryCount: chunks.length,
-    queryTimeMs: chunks.reduce(
-      (total, chunk) => total + chunk.result.metadata.queryTimeMs,
-      0,
-    ),
-    truncated: chunks.some((chunk) => chunk.result.metadata.truncated),
-    warnings: chunks.flatMap((chunk) => chunk.result.warnings),
+    queryCount: 0,
+    apiRequestCount: 0,
+    cacheHits: 0,
+    queryTimeMs: 0,
+    truncated: false,
+    warnings: [] as string[],
   };
 }
 
-function keyRows(keys: ListData[], chunks: ChunkResult[]): AnalyticsKeyRow[] {
-  const totals = new Map(
-    keys.map((key) => [key.hash, zeroAdditiveMetrics()] as const),
-  );
-  const keysByName = new Map<string, ListData[]>();
-  const keysByHash = new Map(keys.map((key) => [key.hash, key] as const));
-
-  for (const key of keys) {
-    const namedKeys = keysByName.get(key.name) ?? [];
-    namedKeys.push(key);
-    keysByName.set(key.name, namedKeys);
-  }
-
-  for (const chunk of chunks) {
-    const occurrenceByName = new Map<string, number>();
-
-    for (const row of chunk.result.data) {
-      const name = String(row.api_key_id ?? "");
-      const hashKey = keysByHash.get(name);
-      const namedKeys = hashKey ? [hashKey] : keysByName.get(name);
-      if (!namedKeys || namedKeys.length === 0) {
-        continue;
-      }
-
-      const occurrence = occurrenceByName.get(name) ?? 0;
-      const key = namedKeys[Math.min(occurrence, namedKeys.length - 1)];
-      occurrenceByName.set(name, occurrence + 1);
-      addMetrics(totals.get(key.hash)!, metricsFromRow(row));
-    }
-  }
-
-  return keys.map((key) => ({
-    keyName: key.name,
-    keyHash: key.hash,
-    disabled: key.disabled,
-    ...withDerivedMetrics(totals.get(key.hash)!),
-  }));
-}
-
-function summaryRows(
-  workspace: Workspace,
-  chunks: ChunkResult[],
-): [AnalyticsSummaryRow] {
-  const total = zeroAdditiveMetrics();
-  for (const chunk of chunks) {
-    for (const row of chunk.result.data) {
-      addMetrics(total, metricsFromRow(row));
-    }
-  }
-
-  return [
-    {
-      workspaceId: workspace.id,
-      workspaceName: workspace.name,
-      ...withDerivedMetrics(total),
-    },
-  ];
-}
-
-function modelRows(chunks: ChunkResult[]): AnalyticsModelRow[] {
-  const totals = new Map<string, AdditiveMetrics>();
-
-  for (const chunk of chunks) {
-    for (const row of chunk.result.data) {
-      const model = String(row.model ?? "");
-      const total = totals.get(model) ?? zeroAdditiveMetrics();
-      addMetrics(total, metricsFromRow(row));
-      totals.set(model, total);
-    }
-  }
-
-  return [...totals.entries()]
-    .map(([model, metrics]) => ({ model, ...withDerivedMetrics(metrics) }))
-    .sort(
-      (left, right) =>
-        right.totalSpend - left.totalSpend ||
-        left.model.localeCompare(right.model),
-    );
+function absorbExecution(
+  stats: ReturnType<typeof emptyMetadata>,
+  result: ExecuteAnalyticsQueryResult,
+): void {
+  stats.queryCount += result.queryCount;
+  stats.apiRequestCount += result.apiRequestCount;
+  stats.cacheHits += result.cacheHits;
+  stats.queryTimeMs += result.queryTimeMs;
+  stats.truncated = stats.truncated || result.truncated;
+  stats.warnings.push(...result.warnings);
 }
 
 export async function analytics(
@@ -351,11 +267,17 @@ export async function analytics(
   const view = options.view ?? "keys";
   const period = options.period ?? "30-days";
 
-  if (!PERIODS.has(period)) {
-    throw new Error(`Unsupported analytics period: ${String(period)}`);
-  }
   if (!VIEWS.has(view)) {
     throw new Error(`Unsupported analytics view: ${String(view)}`);
+  }
+  const customRange = options.from !== undefined || options.to !== undefined;
+  if (!customRange && !PERIODS.has(period)) {
+    throw new Error(`Unsupported analytics period: ${String(period)}`);
+  }
+  if (customRange && (options.from === undefined || options.to === undefined)) {
+    throw new ValidationError(
+      "Both --from and --to are required when supplying a custom range",
+    );
   }
 
   const provisioningKey = getProvisioningKey(options.provisioningKey);
@@ -363,82 +285,186 @@ export async function analytics(
     provisioningKey,
     options.workspace,
   );
+  options.onWorkspaceResolved?.(workspace);
   const client = new OpenRouterClient(provisioningKey, { workspace });
   const selectedKeys = selectKeys(await client.listKeys(true), options);
-  const now = new Date();
-  const range = getAnalyticsRange(period, now);
+  const range = customRange
+    ? parseAnalyticsRange(options.from!, options.to!)
+    : getAnalyticsRange(period, new Date());
+  const resultPeriod: AnalyticsPeriod | "custom" = customRange
+    ? "custom"
+    : period;
   const base = {
     workspace: {
       id: workspace.id,
       name: workspace.name,
       slug: workspace.slug,
     },
-    period,
+    period: resultPeriod,
     range,
   };
 
   if (selectedKeys.length === 0) {
-    const emptyMetadata = {
+    if (view === "summary") {
+      return {
+        ...base,
+        queryCount: 0,
+        queryTimeMs: 0,
+        truncated: false,
+        warnings: [],
+        view,
+        rows: [
+          {
+            workspaceId: workspace.id,
+            workspaceName: workspace.name,
+            ...withDerivedMetrics(zeroAdditiveMetrics()),
+          },
+        ],
+      };
+    }
+    return {
+      ...base,
       queryCount: 0,
       queryTimeMs: 0,
       truncated: false,
       warnings: [],
-    };
-
-    if (view === "summary") {
-      return {
-        ...base,
-        ...emptyMetadata,
-        view,
-        rows: summaryRows(workspace, []),
-      };
-    }
-
-    return {
-      ...base,
-      ...emptyMetadata,
       view,
       rows: [],
     } as AnalyticsResult;
   }
 
-  const chunks = await Promise.all(
-    getAnalyticsChunks(period, now).map(async (chunkRange) => ({
-      range: chunkRange,
-      result: await client.queryAnalytics(
-        buildQuery(
-          view,
-          workspace.id,
-          selectedKeys.map((key) => key.hash),
-          chunkRange,
-        ),
-      ),
-    })),
-  );
-  const metadata = resultMetadata(chunks);
+  const meta = await client.getAnalyticsMeta();
+  const stats = emptyMetadata();
 
-  if (view === "summary") {
+  if (view === "keys") {
+    const totals = new Map(
+      selectedKeys.map((key) => [key.hash, zeroAdditiveMetrics()] as const),
+    );
+    const keysByName = new Map<string, ListData[]>();
+    const keysByHash = new Map(
+      selectedKeys.map((key) => [key.hash, key] as const),
+    );
+    for (const key of selectedKeys) {
+      const named = keysByName.get(key.name) ?? [];
+      named.push(key);
+      keysByName.set(key.name, named);
+    }
+
+    const groups: KeyFilterGroup[] = buildKeyFilterGroups(selectedKeys, true);
+    for (const group of groups) {
+      const result = await executeAnalyticsQuery({
+        client,
+        query: buildQuery("keys", workspace.id, group.hashes, range),
+        meta,
+        concurrency: 4,
+      });
+      absorbExecution(stats, result);
+
+      for (const row of result.rows) {
+        if (group.forcedKey) {
+          addMetrics(totals.get(group.forcedKey.hash)!, metricsFromRow(row));
+          continue;
+        }
+        const rawId = String(row.api_key_id ?? "");
+        const hashMatch = keysByHash.get(rawId);
+        const nameMatches = keysByName.get(rawId);
+        const key =
+          hashMatch ??
+          (nameMatches && nameMatches.length === 1
+            ? nameMatches[0]
+            : undefined);
+        if (!key) {
+          continue;
+        }
+        addMetrics(totals.get(key.hash)!, metricsFromRow(row));
+      }
+    }
+
     return {
       ...base,
-      ...metadata,
+      queryCount: stats.queryCount,
+      queryTimeMs: stats.queryTimeMs,
+      truncated: stats.truncated,
+      warnings: [...new Set(stats.warnings)],
       view,
-      rows: summaryRows(workspace, chunks),
+      rows: selectedKeys.map((key) => ({
+        keyName: key.name,
+        keyHash: key.hash,
+        disabled: key.disabled,
+        ...withDerivedMetrics(totals.get(key.hash)!),
+      })),
     };
   }
 
   if (view === "models") {
+    const result = await executeAnalyticsQuery({
+      client,
+      query: buildQuery(
+        "models",
+        workspace.id,
+        selectedKeys.map((key) => key.hash),
+        range,
+      ),
+      meta,
+      concurrency: 4,
+    });
+    absorbExecution(stats, result);
+    const totals = new Map<string, AdditiveMetrics>();
+    for (const row of result.rows) {
+      const model = String(row.model ?? "");
+      const total = totals.get(model) ?? zeroAdditiveMetrics();
+      addMetrics(total, metricsFromRow(row));
+      totals.set(model, total);
+    }
     return {
       ...base,
-      ...metadata,
+      queryCount: stats.queryCount,
+      queryTimeMs: stats.queryTimeMs,
+      truncated: stats.truncated,
+      warnings: [...new Set(stats.warnings)],
       view,
-      rows: modelRows(chunks),
+      rows: [...totals.entries()]
+        .map(([model, metrics]) => ({
+          model,
+          ...withDerivedMetrics(metrics),
+        }))
+        .sort(
+          (left, right) =>
+            right.totalSpend - left.totalSpend ||
+            left.model.localeCompare(right.model),
+        ),
     };
   }
 
+  const result = await executeAnalyticsQuery({
+    client,
+    query: buildQuery(
+      "summary",
+      workspace.id,
+      selectedKeys.map((key) => key.hash),
+      range,
+    ),
+    meta,
+    concurrency: 4,
+  });
+  absorbExecution(stats, result);
+  const total = zeroAdditiveMetrics();
+  for (const row of result.rows) {
+    addMetrics(total, metricsFromRow(row));
+  }
   return {
     ...base,
-    ...metadata,
+    queryCount: stats.queryCount,
+    queryTimeMs: stats.queryTimeMs,
+    truncated: stats.truncated,
+    warnings: [...new Set(stats.warnings)],
     view,
-    rows: keyRows(selectedKeys, chunks),
-  };
+    rows: [
+      {
+        workspaceId: workspace.id,
+        workspaceName: workspace.name,
+        ...withDerivedMetrics(total),
+      },
+    ],
+  } as AnalyticsResult;
 }

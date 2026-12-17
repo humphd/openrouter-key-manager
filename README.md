@@ -6,7 +6,9 @@ A Node.js library and CLI tool for [creating and managing](https://openrouter.ai
 
 - **Bulk Operations**: Create, delete, rotate, and adjust limits for multiple keys at once
 - **Flexible Tagging**: Organize API keys with custom tags for easy filtering
-- **Usage Tracking**: Analyze requests, spend, tokens, models, and caching
+- **Usage Tracking**: Analyze requests, spend, tokens, models, caching, and cost breakdowns
+- **Robust Analytics Collection**: Arbitrary UTC ranges, automatic 30-day chunking, metadata validation, truncation recovery, concurrency controls, resumable caching, and provenance manifests
+- **Derived Analytics & Reports**: Key/model/app/daily/weekly/student/section/coding-agent datasets, outlier comparisons, distributions, projections, and self-contained HTML/PDF reports with anonymization
 - **Pattern Matching**: Use glob patterns to manage groups of keys
 - **Key Rotation**: Securely rotate keys while preserving names and limits
 - **CSV-Based**: Simple CSV input/output for easy integration
@@ -125,9 +127,12 @@ the command name):
 - `-k, --provisioning-key <key>` - OpenRouter.ai Management API key
 - `-w, --workspace <name-or-id>` - Select a workspace by ID, name, or slug
 
-Commands that operate on API keys (`create`, `bulk-create`, `list`, `report`,
-`analytics`, `delete`, `bulk-delete`, `disable`, `enable`, `set-limit`,
-`bulk-set-limit`, `rotate`, and `bulk-rotate`) use the selected workspace. When
+Commands that operate on API keys or workspace analytics (`create`,
+`bulk-create`, `list`, `report`, `analytics`, `analytics query`,
+`analytics collect`, `analytics report`, `delete`, `bulk-delete`, `disable`,
+`enable`, `set-limit`, `bulk-set-limit`, `rotate`, and `bulk-rotate`) use the
+selected workspace. Analytics commands print the resolved workspace name and
+ID to stderr before running and warn when `--workspace` was omitted. When
 `--workspace` is omitted, they use the Default workspace for an
 organization-scoped management key, or the management key's own workspace for a
 workspace-scoped key. The `workspaces list` and `workspaces create` commands are
@@ -153,6 +158,10 @@ import {
   rotate,
   report,
   analytics,
+  analyticsQuery,
+  analyticsCollect,
+  analyticsReport,
+  writeAnalyticsReport,
   getAnalyticsMeta,
   queryAnalytics,
 } from "openrouter-key-manager";
@@ -205,6 +214,33 @@ if (usage.view === "keys") {
     console.log(row.keyName, row.requests, row.totalSpend);
   }
 }
+
+// Collect chunked, merged datasets with diagnostics and outlier views
+const collection = await analyticsCollect({
+  provisioningKey: "your-provisioning-key",
+  workspace: "my-workspace",
+  from: "2026-09-01",
+  to: "2026-12-16",
+  datasets: ["keys", "app-models", "weekly", "students", "sections"],
+  outDir: "analytics",
+  outlier: "auto",
+});
+
+console.log(collection.manifest.actualCoverage);
+
+// Build an anonymized HTML report from the collected data
+const analyticsReportResult = await analyticsReport({
+  provisioningKey: "your-provisioning-key",
+  workspace: "my-workspace",
+  from: "2026-09-01",
+  to: "2026-12-16",
+  anonymize: true,
+  excludeOutlier: false,
+});
+await writeAnalyticsReport(analyticsReportResult, {
+  format: "html",
+  output: "analytics-report.html",
+});
 ```
 
 #### Library API Reference
@@ -257,15 +293,25 @@ const key = await create({
   }
   ```
 
-- **`list(options)`** - List API keys
+- **`list(options)`** - List API keys with full metadata snapshots
 
   ```typescript
   interface ListOptions {
     provisioningKey?: string;
+    workspace?: string;
     pattern?: string;
     includeDisabled?: boolean;
+    identityConfig?: KeyIdentityConfig;
+    identityFile?: string;
+    full?: boolean;
   }
   ```
+
+  Returned key objects include the core fields (`name`, `hash`, `disabled`,
+  `remaining`) plus full SDK metadata (`limit`, `usage`, usage period fields,
+  timestamps, creator/workspace IDs) and derived identity fields (`email`,
+  `section`, `tags`, `issuedDate`). `full` only controls table display
+  truncation; JSON always contains the full objects.
 
 - **`destroy(options)`** - Delete API keys
 
@@ -329,16 +375,48 @@ const key = await create({
     workspace?: string;
     view?: AnalyticsView; // default: "keys"
     period?: AnalyticsPeriod; // default: "30-days"
+    from?: string; // custom UTC range start; requires to
+    to?: string; // custom UTC range end (exclusive)
     pattern?: string;
     includeDisabled?: boolean;
+    onWorkspaceResolved?: (workspace: Workspace) => void;
   }
   ```
 
   The discriminated `AnalyticsResult` contains the resolved workspace, UTC
-  range, normalized rows, query count and time, truncation state, and warnings.
-  For advanced queries, use `getAnalyticsMeta()` and `queryAnalytics(query)`;
-  raw metric and dimension names remain dynamic strings so they can follow
-  OpenRouter's live metadata catalog.
+  range, normalized rows, query count/time, truncation state, and warnings.
+
+- **`analyticsQuery(options)`** - Generic validated analytics query
+
+  Accepts arbitrary metrics, dimensions, filters, granularity, ordering, and
+  custom ranges (or a JSON query file). Ranges are validated against live
+  metadata, split into <=30-day chunks, merged, and recovered automatically
+  from truncation where possible. Returns normalized rows plus a provenance
+  `manifest`.
+
+- **`analyticsCollect(options)`** - Collect named datasets and derived views
+
+  Runs the requested dataset specifications with chunking, concurrency,
+  optional caching, duplicate-key disambiguation, outlier comparisons, and
+  writes JSON/CSV datasets, `all-keys` metadata snapshots, and `manifest.json`
+  when `outDir` is set.
+
+- **`analyticsReport(options)`** - Generate analytics HTML reports
+
+  Collects report datasets and renders a self-contained HTML report (or writes
+  a PDF via `writeAnalyticsReport`) with KPI cards, weekly/cumulative charts,
+  model/app/category breakdowns, outlier comparison, projections, usage
+  distributions, section rollups, and optional anonymization with identifier
+  leak verification.
+
+- **Generic analytics helpers** are also exported for building custom
+  pipelines: `executeAnalyticsQuery`, `parseAnalyticsRange`,
+  `splitAnalyticsRange`, `mergeAnalyticsRows`, `addDerivedMetrics`,
+  `toWeeklyRows`, `toCumulativeRows`, `computeProjectionScenarios`,
+  `parseKeyIdentity`, `toKeySnapshot`, `classifyApp`, `detectOutlier`,
+  `subtractOutlierRows`, `collectIdentifiers`, `assertAnonymizedOutput`, and
+  query cache helpers. `getAnalyticsMeta()` and raw `queryAnalytics(query)`
+  remain available for direct API access.
 
 ## Quick Start
 
@@ -418,6 +496,28 @@ Analyze usage over the previous 30 complete UTC days:
 openrouter-key-manager analytics
 openrouter-key-manager analytics --summary
 openrouter-key-manager analytics --models --period 7-days
+```
+
+Collect a semester of chunked datasets with a provenance manifest and
+with/without-outlier views:
+
+```bash
+openrouter-key-manager analytics collect \
+  --workspace "Course Workspace" \
+  --from 2026-09-01 --to 2026-12-16 \
+  --out-dir analytics \
+  --outlier auto
+```
+
+Generate an anonymized analytics report with charts, breakdowns, and
+projections:
+
+```bash
+openrouter-key-manager analytics report \
+  --workspace "Course Workspace" \
+  --from 2026-09-01 --to 2026-12-16 \
+  --anon --theme light --format html \
+  --output course-analytics.html
 ```
 
 ### 3. Adjust Spending Limits
@@ -666,7 +766,9 @@ openrouter-key-manager list [options]
 - `-f, --format <format>` - Output format: `table`, `json`, or `csv`
   (default: `table`)
 - `-o, --output <file>` - Write to file instead of stdout
-- `--full` - Show full name and hash (default: truncated)
+- `--full` - Show full name and hash in table output (default: truncated)
+- `--identity <file>` - Identity overrides/section regex JSON used for derived
+  `email`, `section`, and `tags` fields
 
 **Examples:**
 
@@ -703,6 +805,11 @@ openrouter-key-manager list \
   - **With `--full`**: Complete hash
 - `remaining` - Remaining budget in dollars
 - `disabled` - Whether the key is disabled
+
+JSON output also includes full key metadata (`limit`, `usage`, usage period
+fields, `createdAt`, `expiresAt`, `lastUsedAt`, workspace/creator IDs) and
+derived identity fields (`email`, `section`, `tags`, `issuedDate`, plus
+`keyHashes`/`keyNames` style details on analytics snapshots).
 
 **Note:** The `list` command does **not** show the actual API keys for
 security reasons. It only shows the hash, which can be used for management
@@ -1227,15 +1334,22 @@ openrouter-key-manager analytics [options]
 - `--models` - Group usage by model
 - `--period <period>` - Completed UTC window: `hour`, `day`, `7-days`,
   `30-days`, or `90-days` (default: `30-days`)
+- `--from <date>` / `--to <date>` - Custom half-open UTC range
+  `[from, to)` (`YYYY-MM-DD` or ISO 8601); both are required together
 - `-p, --pattern <pattern>` - Select API keys by glob pattern
 - `--include-disabled` - Include disabled keys (default: false)
 - `-f, --format <format>` - Output `table`, `json`, or `csv` (default:
   `table`)
 - `-o, --output <file>` - Write output to a file instead of stdout
 
-`--summary` and `--models` are mutually exclusive. Periods always exclude the
-current partial UTC hour or day. The `90-days` period is queried as three
-contiguous 30-day ranges and merged.
+`--summary` and `--models` are mutually exclusive. Fixed periods always exclude
+the current partial UTC hour or day. All ranges are automatically split into
+<=30-day chunks, merged client-side, and validated against the live analytics
+metadata. Queries use an explicit `limit` up to 10,000 and recover from
+truncation where possible by raising the limit or splitting windows. Duplicate
+key names are disambiguated with per-key hash queries so attribution does not
+drift between chunks. The command prints the resolved workspace name/ID and
+warns when `--workspace` was omitted.
 
 **Examples:**
 
@@ -1246,11 +1360,12 @@ openrouter-key-manager analytics
 # Previous complete UTC day, summarized for the workspace
 openrouter-key-manager analytics --summary --period day
 
-# Models used by matching keys over seven complete UTC days
+# Custom semester range
 openrouter-key-manager analytics \
   --models \
-  --period 7-days \
-  --pattern "*CCP555*"
+  --from 2026-09-01 \
+  --to 2026-12-16 \
+  --workspace "Course Workspace"
 
 # Export the previous completed hour as CSV
 openrouter-key-manager analytics \
@@ -1268,28 +1383,305 @@ zero.
 
 The command uses OpenRouter's
 [analytics query API](https://openrouter.ai/docs/api/api-reference/analytics/query-analytics-data),
-not the older fixed-window activity endpoint. If OpenRouter reports warnings or
-truncation, the command prints a warning to stderr and still emits the available
-data.
+not the older fixed-window activity endpoint. For arbitrary metrics/dimensions,
+named datasets, historical key reconciliation, derived analysis, and reports,
+use the `analytics query`, `analytics collect`, and `analytics report`
+subcommands below.
 
-For advanced library queries outside this curated interface:
+---
 
-```typescript
-import { getAnalyticsMeta, queryAnalytics } from "openrouter-key-manager";
+### `analytics query`
 
-const metadata = await getAnalyticsMeta({ provisioningKey: "your-key" });
-const raw = await queryAnalytics(
-  {
-    metrics: ["request_count", "total_usage"],
-    dimensions: ["model"],
-  },
-  { provisioningKey: "your-key" },
-);
+Run a generic, validated, chunked, and merged analytics query.
+
+```bash
+openrouter-key-manager analytics query [options]
 ```
 
-See OpenRouter's
-[analytics metadata API](https://openrouter.ai/docs/api/api-reference/analytics/get-available-analytics-metrics-and-dimensions)
-for the current metric and dimension catalog.
+**Options:**
+
+- `--query <file>` - JSON query body file (same shape as the OpenRouter
+  analytics query body; `timeRange.start`/`end` may be strings or dates)
+- `--from <date>` / `--to <date>` - Half-open UTC range `[from, to)`
+- `--metrics <list>` - Comma-separated metric names
+- `--dimensions <list>` - Comma-separated dimension names (max 2)
+- `--granularity <granularity>` - e.g. `hour`, `day`, `week`, `month`
+- `--filter <expr>` - Repeatable filter expression:
+  `field=operator:value` (e.g. `model=eq:gpt-4o` or
+  `api_key_id=in:hash1,hash2`; array values may also be JSON)
+- `--limit <number>` - Rows per query, max 10,000 (default 10,000)
+- `--group-limit <number>` - Max rows per dimension combination
+- `--order-by <field:asc|desc>` - Ordering
+- `--dry-run` - Print planned queries/windows without calling the query API
+- `--concurrency <number>` - Max concurrent chunk queries (default 4)
+- `--cache-dir <dir>` - Directory for resumable query-response caching
+- `--refresh` - Ignore cached responses
+- `--max-chunk-days <days>` - Chunk size in days, 1-31 (default 30)
+- `-f, --format <format>` - `table`, `json`, or `csv` (default: `table`)
+- `-o, --output <file>` - Write output to a file
+- `--manifest <file>` - Write query manifest/provenance JSON separately
+
+If no `workspace` filter is present, the resolved workspace (including the
+Default workspace fallback if `--workspace` is omitted) is added explicitly. The
+query is validated against `getAnalyticsMeta()`, known API constraints are
+checked up front, incompatible request/error metrics are split into a separate
+query when compatible with the dimensions, and failed possible-cache metric
+queries retry without those metrics when other metrics remain. JSON output
+contains the normalized `rows`, coverage, query stats, warnings, and a
+`manifest`; CSV/table output contains the merged rows.
+
+**Example:**
+
+```bash
+openrouter-key-manager analytics query \
+  --workspace "Course Workspace" \
+  --from 2026-09-01 --to 2026-12-16 \
+  --metrics request_count,total_usage,tokens_total,tokens_prompt,tokens_completion,reasoning_tokens,cached_tokens \
+  --dimensions api_key_id,model \
+  --granularity day \
+  --limit 10000 \
+  --filter "model=in:openai/gpt-4o,anthropic/claude-sonnet-4" \
+  --manifest key-models-manifest.json \
+  --format json \
+  --output key-models.json
+```
+
+**Query file example:**
+
+```json
+{
+  "metrics": ["request_count", "total_usage", "tokens_total"],
+  "dimensions": ["model"],
+  "granularity": "day",
+  "filters": [
+    { "field": "workspace", "operator": "eq", "value": "<workspace-id>" }
+  ],
+  "timeRange": {
+    "start": "2026-09-01T00:00:00Z",
+    "end": "2026-12-16T00:00:00Z"
+  },
+  "orderBy": { "field": "total_usage", "direction": "desc" }
+}
+```
+
+```bash
+openrouter-key-manager analytics query \
+  --query query.json --dry-run
+```
+
+---
+
+### `analytics collect`
+
+Collect named primary and derived datasets with automatic chunking, merging,
+manifest provenance, optional outlier comparisons, and resumable caching.
+
+```bash
+openrouter-key-manager analytics collect --from <date> --to <date> [options]
+```
+
+**Options:**
+
+- `--from <date>` / `--to <date>` - Required half-open UTC range
+- `--datasets <list>` - Comma-separated dataset names (default: comprehensive
+  set of primary + derived datasets below)
+- `--metrics <list>` - Comma-separated additive metrics (default includes
+  requests, usage, token kinds, cache/cost breakdowns, and cached response
+  counts)
+- `--out-dir <dir>` - Output directory (default: `analytics`)
+- `--format <format>` - Dataset file format: `json`, `csv`, or `both`
+  (default: `both`)
+- `-p, --pattern <pattern>` - Select matching keys (switches to current-key
+  filtering)
+- `--exclude-disabled` - Exclude disabled keys from key-filtered selection
+- `--key-filter <mode>` - `workspace` (default; explicit workspace filter
+  captures historical/deleted keys when resolvable) or `current` (filter current
+  key hashes; enables exact duplicate-name disambiguation)
+- `--no-disambiguate-duplicate-keys` - Disable the default per-key hash queries
+  for duplicate key names
+- `--outlier <selector>` - `none` (default), `auto`, or a key hash/name/email
+  to exclude; when active, also writes `*-excluding-outlier` datasets
+- `--outlier-metric <metric>` - Metric for `--outlier auto` (default:
+  `tokens_total`)
+- `--identity <file>` - Identity overrides/section regex JSON
+- `--classification <file>` - Coding-agent classification JSON
+- `--concurrency <number>` - Max concurrent queries (default 4)
+- `--cache-dir <dir>` - Directory for resumable query-response caching
+- `--refresh` - Ignore cached responses
+- `--max-chunk-days <days>` - Chunk size in days, 1-31 (default 30)
+- `--dry-run` - Plan queries without executing or writing files
+
+**Primary dataset specifications:**
+
+- `keys` - per-key totals
+- `key-models`, `key-apps` - per-key breakdowns
+- `app-models` - app × model
+- `daily`, `daily-key`, `daily-app`, `daily-model`, `daily-key-app`,
+  `daily-app-model` - daily time series
+- `skins`, `origins` - breakdowns by skin/origin (optional; skipped with a
+  warning if absent from live metadata)
+- `errors` - request/error metrics (`total_request_count`, `gateway_5xx_count`,
+  `provider_5xx_count`) queried separately with compatible dimensions
+
+**Derived datasets:**
+
+- `summary` - one workspace aggregate row with key counts
+- `models`, `apps` - rolled up from `app-models`
+- `weekly`, plus `weekly-key`, `weekly-app`, `weekly-model`, `weekly-key-app`,
+  `weekly-app-model` - ISO-week rollups (Monday UTC) with `isPartialWeek`
+- `students` - duplicate/retry key consolidation by email with top model/app
+  and coding-agent totals; `sections` - section-level rollup from students
+- `coding-agent-app-models`, `coding-agent-models`, `coding-agent-weekly` -
+  configurable coding-agent views, including active agent users per week
+
+**Files written:**
+
+- One JSON and/or CSV file per requested dataset: `<out-dir>/<dataset>.json`
+  and `.csv`
+- When outlier exclusion is active: matching
+  `<out-dir>/<dataset>-excluding-outlier.json` / `.csv` files
+- `all-keys.json` / `.csv` - full key metadata + derived identity snapshot
+- `manifest.json` - workspace, requested vs actual coverage, chunks, query
+  counts/time, truncation/warnings, per-dataset metadata, key summary (including
+  unmatched/ambiguous IDs), outlier descriptor, and methodology notes
+
+**Key identity and historical keys:**
+
+- Default `workspace` filtering includes usage from deleted/rotated keys that
+  are still returned by the analytics API. Rows are reconciled by hash first and
+  unique name second; unmatched/deleted IDs are reported in the manifest and
+  retained with derived email/section when parseable. Ambiguous duplicate names
+  are marked rather than arbitrarily assigned.
+- `--key-filter current` filters current key hashes and (by default) queries each
+  duplicate-name key separately so per-key rows are exact. Use `--no-disambiguate-duplicate-keys`
+  to disable that if query volume is a concern.
+- `--outlier auto` detects the highest key row for `--outlier-metric`; excluding
+  views subtract additive metrics from aggregate datasets using exact
+  per-outlier-key queries (or filter key-dimension datasets directly) and
+  recompute derived ratios afterward.
+
+**Identity config example (`--identity`):**
+
+```json
+{
+  "sectionPattern": "\\b(NAA|NBB|NSA|NSB|NCC|V1A)\\b",
+  "overrides": {
+    "<key-hash-or-exact-name>": {
+      "email": "alice@example.com",
+      "section": "NAA",
+      "tags": ["example"]
+    }
+  }
+}
+```
+
+**Coding-agent classification config example (`--classification`):**
+
+```json
+{
+  "codingAgents": [
+    "pi",
+    "OpenCode",
+    "Codex",
+    "Claude Code",
+    "my-agent-*",
+    "/^internal-agent-v\\d$/"
+  ],
+  "excludeApps": ["My Custom Script"],
+  "caseSensitive": false
+}
+```
+
+Apps are classified into `coding-agent`, `other`, and an explicit `unknown`
+bucket. Defaults include common coding agents; matching supports exact names,
+globs, and `/regex/` patterns.
+
+**Example:**
+
+```bash
+openrouter-key-manager analytics collect \
+  --workspace "Course Workspace" \
+  --from 2026-09-01 --to 2026-12-16 \
+  --out-dir analytics \
+  --datasets keys,key-models,key-apps,app-models,models,apps,weekly,students,sections \
+  --outlier auto \
+  --cache-dir .analytics-cache
+```
+
+---
+
+### `analytics report`
+
+Collect analytics and generate a self-contained HTML report (or PDF) with KPI
+cards, weekly/cumulative charts, model/app/category breakdowns, cache/cost
+detail, outlier comparison, projections, distributions, and section rollups.
+
+```bash
+openrouter-key-manager analytics report --from <date> --to <date> [options]
+```
+
+**Options:**
+
+- `--from <date>` / `--to <date>` - Required half-open UTC range
+- `--outlier <selector>` - `auto` (default), `none`, or key hash/name/email
+- `--outlier-metric <metric>` - Auto-outlier metric (default: `tokens_total`)
+- `--anon` / `--redact` - Produce an anonymized aggregate report and verify that
+  no key names, hashes, emails, or unmatched identifiers appear in the output
+- `--exclude-outlier` - Use excluding-outlier totals for main report views
+  (comparison cards/tables still show with/without outlier values when
+  available)
+- `--no-individual-rows` - Omit individual student/key tables
+- `--theme <theme>` - `light`, `dark`, or `auto` (default: `light`; print CSS
+  forces a light print-friendly layout)
+- `--format <format>` - `html` or `pdf` (default: `html`)
+- `-o, --output <file>` - Output file (default:
+  `analytics-report-YYYY-MM-DD.html` or `.pdf`)
+- `--projection-weeks <number>` - Projection horizon (default: 14)
+- `--adoptions <list>` - Comma-separated adoption scenarios between 0 and 1
+  (default derives observed full-week adoption plus `0.75,0.9,1`; partial weeks
+  are excluded from projection bases)
+- `--collection-dir <dir>` - Also write the raw collection datasets and
+  manifest used for the report
+- `-p, --pattern <pattern>`, `--exclude-disabled`, `--key-filter <mode>`,
+  `--no-disambiguate-duplicate-keys`, `--identity <file>`,
+  `--classification <file>`, `--concurrency <number>`, `--cache-dir <dir>`,
+  `--refresh`, `--max-chunk-days <days>` - Same collection controls as above
+
+The report uses UTC ranges, flags partial ISO weeks, shows an explicit
+Unknown/unclassified app bucket, and can compare outlier-included vs
+outlier-excluded totals. Anonymized mode omits individual rows and outlier
+identifiers, keeps only aggregate totals/distributions/group rollups, and runs
+a post-render verification guard that fails if any collected identifier or
+email-like value is found.
+
+PDF export uses a local headless Chromium/Chrome/Edge or `wkhtmltopdf`
+executable. Set `CHROME_PATH` or `OPENROUTER_PDF_BROWSER` if it is not on
+`PATH`, or use `--format html` for a self-contained printable HTML file.
+
+**Examples:**
+
+```bash
+# Full HTML report with automatic outlier comparison
+openrouter-key-manager analytics report \
+  --workspace "Course Workspace" \
+  --from 2026-09-01 --to 2026-12-16 \
+  --output report.html
+
+# Leadership-safe anonymized PDF, main views excluding the outlier
+openrouter-key-manager analytics report \
+  --workspace "Course Workspace" \
+  --from 2026-09-01 --to 2026-12-16 \
+  --outlier auto --exclude-outlier --anon \
+  --theme light --format pdf \
+  --output report-anon.pdf
+
+# Save collection artifacts alongside the report
+openrouter-key-manager analytics report \
+  --from 2026-09-01 --to 2026-12-16 \
+  --collection-dir analytics \
+  --no-individual-rows \
+  --output report-aggregate.html
+```
 
 ---
 
@@ -1349,6 +1741,12 @@ The HTML report includes:
 - Creation date
 
 The report is a self-contained HTML file that works in any browser.
+
+> [!NOTE]
+> This `report` command is a current-key usage snapshot. For date-range
+> analytics with charts, token/cache/cost breakdowns, model/app views, outlier
+> comparison, projections, anonymization, and PDF export, use
+> [`analytics report`](#analytics-report).
 
 ---
 
