@@ -269,6 +269,7 @@ program
   .description("Disable API key(s)")
   .option("-p, --pattern <pattern>", "Filter by glob pattern")
   .option("--hash <hash>", "Key hash to disable")
+  .option("--all", "Select all keys in the workspace")
   .option("-y, --confirm", "Skip confirmation prompt")
   .action(async (options) => {
     try {
@@ -319,6 +320,7 @@ program
   .description("Enable API key(s)")
   .option("-p, --pattern <pattern>", "Filter by glob pattern")
   .option("--hash <hash>", "Key hash to enable")
+  .option("--all", "Select all keys in the workspace")
   .option("-y, --confirm", "Skip confirmation prompt")
   .action(async (options) => {
     try {
@@ -370,6 +372,7 @@ program
   .description("Delete API key(s)")
   .option("-p, --pattern <pattern>", "Filter by glob pattern")
   .option("--hash <hash>", "Key hash to delete")
+  .option("--all", "Select all keys in the workspace")
   .option("-y, --confirm", "Skip confirmation prompt")
   .action(async (options) => {
     try {
@@ -383,7 +386,13 @@ program
           return;
         }
 
-        const confirmed = await confirmAction("delete", keysToDelete);
+        const confirmed = await confirmAction(
+          "delete",
+          keysToDelete,
+          opts.all
+            ? "This will delete every key in the selected workspace."
+            : undefined,
+        );
         if (!confirmed) {
           return;
         }
@@ -561,6 +570,7 @@ program
   )
   .option("-p, --pattern <pattern>", "Filter by glob pattern")
   .option("--hash <hash>", "Key hash to update")
+  .option("--all", "Select all keys in the workspace")
   .option("-y, --confirm", "Skip confirmation prompt")
   .action(async (options) => {
     try {
@@ -680,6 +690,7 @@ program
   )
   .option("-p, --pattern <pattern>", "Filter by glob pattern")
   .option("--hash <hash>", "Key hash to rotate")
+  .option("--all", "Select all keys in the workspace")
   .option("-y, --confirm", "Skip confirmation prompt")
   .option("-o, --output <file>", "CSV output file (default: auto-generated)")
   .action(async (options) => {

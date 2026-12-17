@@ -1,4 +1,5 @@
 import { OpenRouterClient } from "../lib/api-client.js";
+import { getWorkspaceKeyHashes } from "../lib/key-selector.js";
 import { parseKeyFile } from "../lib/file-parser.js";
 import { validateLimit } from "../lib/validators.js";
 import { getProvisioningKey } from "../utils/config.js";
@@ -33,10 +34,22 @@ export async function bulkSetLimit(
   );
 
   const client = new OpenRouterClient(provisioningKey, { workspace });
+  const workspaceKeyHashes = await getWorkspaceKeyHashes(
+    client,
+    options.workspace,
+  );
   const updated: string[] = [];
   const errors: Array<{ key: string; error: string }> = [];
 
   for (const key of keys) {
+    if (workspaceKeyHashes && !workspaceKeyHashes.has(key.hash)) {
+      errors.push({
+        key: key.name,
+        error: `Key not found in workspace "${options.workspace}"`,
+      });
+      continue;
+    }
+
     try {
       await client.setKeyLimit(key.hash, options.limit);
       updated.push(key.name);

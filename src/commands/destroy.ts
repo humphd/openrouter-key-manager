@@ -8,6 +8,7 @@ import chalk from "chalk";
 export interface DestroyOptions extends GlobalOptions {
   pattern?: string;
   hash?: string;
+  all?: boolean;
   confirm?: boolean;
 }
 

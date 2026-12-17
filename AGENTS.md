@@ -81,6 +81,14 @@ Common scripts from `package.json`:
   - `src/lib/key-formatter.ts`
   - `src/lib/validators.ts`
 
+## OpenRouter agent skills
+
+- Project-level Agent Skills from <https://github.com/OpenRouterTeam/skills> are
+  vendored under `.agents/skills/`.
+- These are loaded automatically by Pi and other Agent Skills-compatible tools.
+- Do not reformat or lint vendored skill files; `.agents/` is excluded from
+  Prettier and oxlint.
+
 ## Agent-specific notes
 
 - Prefer reading and editing source under `src/` instead of inspecting `dist/`.

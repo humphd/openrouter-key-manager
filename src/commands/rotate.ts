@@ -7,6 +7,7 @@ import type { GlobalOptions, KeyInfo } from "../types.js";
 export interface RotateOptions extends GlobalOptions {
   pattern?: string;
   hash?: string;
+  all?: boolean;
   confirm?: boolean;
   output?: string;
 }

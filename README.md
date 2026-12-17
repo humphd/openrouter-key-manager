@@ -117,6 +117,26 @@ The workspace must contain no API keys.
 
 See the [CLI Commands](#commands) section below for detailed command documentation.
 
+### Global options
+
+These options are accepted by every command (and can be placed before or after
+the command name):
+
+- `-k, --provisioning-key <key>` - OpenRouter.ai Management API key
+- `-w, --workspace <name-or-id>` - Select a workspace by ID, name, or slug
+
+Commands that operate on API keys (`create`, `bulk-create`, `list`, `report`,
+`analytics`, `delete`, `bulk-delete`, `disable`, `enable`, `set-limit`,
+`bulk-set-limit`, `rotate`, and `bulk-rotate`) use the selected workspace. When
+`--workspace` is omitted, they use the Default workspace for an
+organization-scoped management key, or the management key's own workspace for a
+workspace-scoped key. The `workspaces list` and `workspaces create` commands are
+organization-level operations and do not use `--workspace`; `workspaces delete`
+takes the workspace as its positional argument. For the file-based bulk commands
+(`bulk-delete`, `bulk-set-limit`, and `bulk-rotate`), explicitly passing
+`--workspace` limits operations to hashes that belong to that workspace; hashes
+outside it are reported as errors.
+
 ### Library Usage
 
 Import and use the library functions in your application:
@@ -738,9 +758,10 @@ openrouter-key-manager set-limit [options]
 
 - `-p, --pattern <pattern>` - Filter by glob pattern
 - `--hash <hash>` - Specific key hash to update
+- `--all` - Select all keys in the workspace
 - `-y, --confirm` - Skip confirmation prompt
 
-**Note:** Either `--pattern` or `--hash` is required (but not both).
+**Note:** Exactly one of `--pattern`, `--hash`, or `--all` is required.
 
 **Examples:**
 
@@ -863,10 +884,11 @@ openrouter-key-manager rotate [options]
 
 - `-p, --pattern <pattern>` - Filter by glob pattern
 - `--hash <hash>` - Specific key hash to rotate
+- `--all` - Select all keys in the workspace
 - `-y, --confirm` - Skip confirmation prompt
 - `-o, --output <file>` - CSV output file (default: auto-generated)
 
-**Note:** Either `--pattern` or `--hash` is required (but not both).
+**Note:** Exactly one of `--pattern`, `--hash`, or `--all` is required.
 
 **Examples:**
 
@@ -1026,9 +1048,10 @@ openrouter-key-manager disable [options]
 
 - `-p, --pattern <pattern>` - Filter by glob pattern
 - `--hash <hash>` - Specific key hash to disable
+- `--all` - Select all keys in the workspace
 - `-y, --confirm` - Skip confirmation prompt
 
-**Note:** Either `--pattern` or `--hash` is required (but not both).
+**Note:** Exactly one of `--pattern`, `--hash`, or `--all` is required.
 
 **Examples:**
 
@@ -1057,9 +1080,10 @@ openrouter-key-manager enable [options]
 
 - `-p, --pattern <pattern>` - Filter by glob pattern
 - `--hash <hash>` - Specific key hash to enable
+- `--all` - Select all keys in the workspace
 - `-y, --confirm` - Skip confirmation prompt
 
-**Note:** Either `--pattern` or `--hash` is required (but not both).
+**Note:** Exactly one of `--pattern`, `--hash`, or `--all` is required.
 
 **Examples:**
 
@@ -1088,9 +1112,10 @@ openrouter-key-manager delete [options]
 
 - `-p, --pattern <pattern>` - Filter by glob pattern
 - `--hash <hash>` - Specific key hash to delete
+- `--all` - Select all keys in the workspace
 - `-y, --confirm` - Skip confirmation prompt
 
-**Note:** Either `--pattern` or `--hash` is required (but not both).
+**Note:** Exactly one of `--pattern`, `--hash`, or `--all` is required.
 
 **Examples:**
 
@@ -1103,6 +1128,12 @@ openrouter-key-manager delete --pattern "*CCP555*"
 
 # Delete all keys from specific date
 openrouter-key-manager delete --pattern "*2025-01-15*" -y
+
+# Delete every key in a workspace (confirmation lists the keys first)
+openrouter-key-manager delete --workspace custom-workspace --all
+
+# Skip confirmation in automation
+openrouter-key-manager delete --workspace custom-workspace --all -y
 ```
 
 ---
@@ -1487,8 +1518,8 @@ openrouter-key-manager delete --pattern "*CCP555*" -y
 13. **Use `-y` for automation** - The `-y` flag (shorthand for `--confirm`)
     is useful in scripts to skip confirmation prompts.
 
-14. **Mutual exclusivity** - Remember that `--pattern` and `--hash` cannot be
-    used together. Choose the appropriate one for your use case.
+14. **Mutual exclusivity** - Remember that `--pattern`, `--hash`, and `--all`
+    cannot be used together. Choose the appropriate one for your use case.
 
 15. **Rotation vs. Creation** - Use `rotate` when you want to keep the same
     key names (e.g., semester transitions). Use `create` when you want new

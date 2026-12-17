@@ -1,5 +1,6 @@
 import chalk from "chalk";
 import { OpenRouterClient } from "../lib/api-client.js";
+import { getWorkspaceKeyHashes } from "../lib/key-selector.js";
 import { parseKeyFile } from "../lib/file-parser.js";
 import { getProvisioningKey } from "../utils/config.js";
 import { resolveWorkspace } from "../utils/workspaces.js";
@@ -29,10 +30,22 @@ export async function bulkDestroy(
   );
 
   const client = new OpenRouterClient(provisioningKey, { workspace });
+  const workspaceKeyHashes = await getWorkspaceKeyHashes(
+    client,
+    options.workspace,
+  );
   const deleted: string[] = [];
   const errors: Array<{ key: string; error: string }> = [];
 
   for (const key of keys) {
+    if (workspaceKeyHashes && !workspaceKeyHashes.has(key.hash)) {
+      errors.push({
+        key: key.name,
+        error: `Key not found in workspace "${options.workspace}"`,
+      });
+      continue;
+    }
+
     try {
       await client.deleteKeyByHash(key.hash);
       console.error(chalk.green(`✓ Deleted key: "${key.name}"`));

@@ -7,6 +7,7 @@ import type { GlobalOptions } from "../types.js";
 export interface DisableOptions extends GlobalOptions {
   pattern?: string;
   hash?: string;
+  all?: boolean;
   confirm?: boolean;
 }
 

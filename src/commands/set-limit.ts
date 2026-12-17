@@ -8,6 +8,7 @@ import type { GlobalOptions } from "../types.js";
 export interface SetLimitOptions extends GlobalOptions {
   pattern?: string;
   hash?: string;
+  all?: boolean;
   limit: number;
   confirm?: boolean;
 }

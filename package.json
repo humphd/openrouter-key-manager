@@ -30,7 +30,7 @@
     "prettier-check": "prettier . --check",
     "format-check": "pnpm prettier-check",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint",
+    "lint": "oxlint --ignore-pattern=.agents",
     "test": "pnpm test:unit",
     "test:unit": "vitest run --exclude src/e2e.test.ts",
     "test:e2e": "pnpm build && vitest run src/e2e.test.ts",

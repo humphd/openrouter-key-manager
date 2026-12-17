@@ -1,4 +1,5 @@
 import { OpenRouterClient } from "../lib/api-client.js";
+import { getWorkspaceKeyHashes } from "../lib/key-selector.js";
 import { parseKeyFile } from "../lib/file-parser.js";
 import { getProvisioningKey, getTodayDate } from "../utils/config.js";
 import { resolveWorkspace } from "../utils/workspaces.js";
@@ -30,10 +31,22 @@ export async function bulkRotate(
   );
 
   const client = new OpenRouterClient(provisioningKey, { workspace });
+  const workspaceKeyHashes = await getWorkspaceKeyHashes(
+    client,
+    options.workspace,
+  );
   const rotated: KeyInfo[] = [];
   const errors: Array<{ key: string; error: string }> = [];
 
   for (const key of keys) {
+    if (workspaceKeyHashes && !workspaceKeyHashes.has(key.hash)) {
+      errors.push({
+        key: key.name,
+        error: `Key not found in workspace "${options.workspace}"`,
+      });
+      continue;
+    }
+
     try {
       // Get full key details
       const keyDetails = await client.getKey(key.hash);

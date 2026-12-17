@@ -7,6 +7,7 @@ import { resolveWorkspace } from "../utils/workspaces.js";
 export interface KeySelectorOptions extends GlobalOptions {
   pattern?: string;
   hash?: string;
+  all?: boolean;
 }
 
 export interface SelectedKey {
@@ -19,13 +20,19 @@ export async function getSelectedKeys(
   options: KeySelectorOptions,
   client?: OpenRouterClient,
 ): Promise<SelectedKey[]> {
-  // Validate that only one of pattern or hash is provided
+  // Validate that exactly one selector is provided
   if (options.pattern && options.hash) {
     throw new Error("Cannot specify both --pattern and --hash. Choose one.");
   }
 
-  if (!options.pattern && !options.hash) {
-    throw new Error("Either --pattern or --hash must be provided");
+  if (options.all && (options.pattern || options.hash)) {
+    throw new Error(
+      "Cannot specify --all with --pattern or --hash. Choose one.",
+    );
+  }
+
+  if (!options.pattern && !options.hash && !options.all) {
+    throw new Error("Either --pattern, --hash, or --all must be provided");
   }
 
   let apiClient = client;
@@ -55,6 +62,8 @@ export async function getSelectedKeys(
     if (selectedKeys.length === 0) {
       throw new Error(`No keys match pattern: ${options.pattern}`);
     }
+  } else if (options.all && selectedKeys.length === 0) {
+    throw new Error("No keys found");
   }
 
   return selectedKeys.map((k) => ({
@@ -62,4 +71,16 @@ export async function getSelectedKeys(
     hash: k.hash,
     limit: k.limit,
   }));
+}
+
+export async function getWorkspaceKeyHashes(
+  client: OpenRouterClient,
+  workspace?: string,
+): Promise<Set<string> | undefined> {
+  if (!workspace) {
+    return undefined;
+  }
+
+  const keys = await client.listKeys(true);
+  return new Set(keys.map((key) => key.hash));
 }
